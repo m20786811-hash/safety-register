@@ -172,7 +172,7 @@ window.addEventListener('hashchange', route);
 
 /* ---------- الهيكل العام ---------- */
 function screen(html, title, showTabs, after) {
-  $('#boot').hidden = true;
+  var bootEl = $('#boot'); if (bootEl) bootEl.hidden = true;
   $('#topbar').hidden = false;
   $('#title').textContent = title || 'سجل السلامة';
   $('#main').innerHTML = typeof html === 'function' ? html() : html;

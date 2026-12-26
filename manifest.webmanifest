@@ -1,0 +1,10 @@
+{
+  "name": "سجل السلامة والصحة المهنية",
+  "short_name": "سجل السلامة",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f2f5f8",
+  "theme_color": "#0f3d5c",
+  "dir": "rtl",
+  "lang": "ar"
+}

@@ -159,6 +159,7 @@ function route() {
     if (h === '#/setup' || h === '#/first' || h === '#/forgot') return render();
     return go('#/login');
   }
+  if (!profile) { clearSession(); return go('#/login'); }
   if (profile && !profile.active) {
     return screen(function () {
       return '<div class="card center"><h2>حسابك لسه مش مفعّل</h2><p class="muted">كلّم المسؤول عن السلامة عشان يفعّل حسابك.</p><button class="btn ghost" id="lo">تسجيل خروج</button></div>';
@@ -388,10 +389,12 @@ function renderHome() {
         '<div class="row" style="gap:8px;margin-bottom:14px">' +
         '<button class="btn soft sm" id="goItems" style="flex:1">كل العناصر</button>' +
         '<button class="btn sm" id="goAdd" style="flex:1">+ عنصر جديد</button></div>' +
+        '<button class="btn ghost" id="goRound" style="margin-bottom:14px">نموذج مرور جديد</button>' +
         '<div class="card"><h2>محتاج فحص</h2>' + (rows ? '<div class="list">' + rows + '</div>' : '<div class="empty">مفيش حاجة مستحقة — تمام 👌</div>') + '</div>';
     }, 'سجل السلامة', true, function () {
       $('#goItems').onclick = function () { go('#/items'); };
       $('#goAdd').onclick = function () { go('#/itemnew'); };
+      $('#goRound').onclick = function () { go('#/round'); };
     });
   }).catch(function (e) { fail(e, renderHome); });
 }
@@ -516,12 +519,14 @@ function renderItem(id) {
           '<div>الحالة: <b>' + esc(statusText(it.status)) + '</b></div>' +
           (it.notes ? '<div style="margin-top:6px">ملاحظات: ' + esc(it.notes) + '</div>' : '') + '</div>' +
           '<div class="row" style="gap:8px;margin-top:12px"><button class="btn sm" id="addInsp" style="flex:1">تسجيل فحص</button>' +
-          '<button class="btn ghost sm" id="edit" style="flex:1">تعديل البيانات</button></div></div>' +
+          '<button class="btn ghost sm" id="edit" style="flex:1">تعديل البيانات</button></div>' +
+          '<button class="btn ghost sm" id="addNote" style="width:100%;margin-top:8px">+ ملاحظة (صورة / تسجيل صوتي)</button></div>' +
           '<div class="card"><h2>سجل الفحوصات</h2>' + (inspRows || '<div class="empty">مفيش فحوصات متسجلة</div>') + '</div>' +
           '<div class="card"><h2>الملاحظات</h2>' + (noteRows || '<div class="empty">مفيش ملاحظات</div>') + '</div>';
       }, 'تفاصيل العنصر', true, function () {
         $('#edit').onclick = function () { go('#/item/' + it.id + '/edit'); };
         $('#addInsp').onclick = function () { doInspection(it); };
+        $('#addNote').onclick = function () { noteSheet(it, null, function () { renderItem(it.id); }); };
       });
     });
   }).catch(function (e) { fail(e, function () { renderItem(id); }); });
@@ -918,13 +923,257 @@ function renderMe() {
   });
 }
 
+
+/* ---------- رفع الوسائط ---------- */
+function uploadMedia(blob, bucket, ext) {
+  var path = new Date().toISOString().slice(0, 10) + '/' + (window.crypto && crypto.randomUUID ? crypto.randomUUID() : String(Date.now())) + '.' + ext;
+  return fetch(CFG.url + '/storage/v1/object/' + bucket + '/' + path, {
+    method: 'POST',
+    headers: { apikey: CFG.anon, Authorization: 'Bearer ' + session.access_token, 'Content-Type': blob.type || 'application/octet-stream', 'x-upsert': 'false' },
+    body: blob
+  }).then(function (r) {
+    if (!r.ok) throw new Error('تعذر رفع الملف، جرّب تاني');
+    return path;
+  });
+}
+
+/* ---------- نموذج الملاحظة (نص + صورة + صوت) ---------- */
+function noteSheet(item, roundId, onSaved) {
+  var photoBlob = null, voiceBlob = null, voiceSec = 0, rec = null, timer = null;
+  openSheet('<h2>ملاحظة جديدة</h2><p class="muted small">' + esc(item.type_name || '') + ' ' + esc(item.code) + '</p><div id="e"></div>' +
+    '<div class="field"><label for="nb">الملاحظة</label><textarea id="nb" placeholder="اكتب اللي شفته…"></textarea></div>' +
+    '<div class="field"><label for="np">صورة</label><input id="np" type="file" accept="image/*" capture="environment"><div id="npv" class="hint">مفيش صورة</div></div>' +
+    '<div class="field"><label>تسجيل صوتي</label><button class="btn soft" id="rec" type="button">🎙️ ابدأ التسجيل</button><div id="rv" class="hint">مفيش تسجيل</div></div>' +
+    '<button class="btn" id="saveNote" type="button">حفظ الملاحظة</button>', function () {
+    $('#np').onchange = function () {
+      var f = this.files && this.files[0];
+      if (!f) return;
+      $('#npv').textContent = 'جاري تجهيز الصورة…';
+      compressImage(f).then(function (b) {
+        photoBlob = b;
+        $('#npv').innerHTML = '<img src="' + URL.createObjectURL(b) + '" style="width:100%;max-height:120px;object-fit:cover;border-radius:10px;margin-top:6px">';
+      }).catch(function (e) { $('#npv').textContent = e.message; });
+    };
+    $('#rec').onclick = function () {
+      var btn = this;
+      if (rec && rec.state === 'recording') { rec.stop(); return; }
+      if (!navigator.mediaDevices || !window.MediaRecorder) { $('#rv').textContent = 'التسجيل الصوتي مش مدعوم على المتصفح ده'; return; }
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+        var chunks = [], started = Date.now();
+        rec = new MediaRecorder(stream);
+        rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+        rec.onstop = function () {
+          clearInterval(timer);
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          voiceSec = Math.round((Date.now() - started) / 1000);
+          voiceBlob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+          $('#rv').textContent = 'تم التسجيل (' + voiceSec + ' ث)';
+          btn.textContent = '🎙️ ابدأ التسجيل';
+        };
+        rec.start();
+        btn.textContent = '⏹️ إيقاف التسجيل';
+        $('#rv').textContent = 'جاري التسجيل… 0 ث';
+        timer = setInterval(function () { $('#rv').textContent = 'جاري التسجيل… ' + Math.round((Date.now() - started) / 1000) + ' ث'; }, 1000);
+      }).catch(function () { $('#rv').textContent = 'محتاج إذن المايك من المتصفح'; });
+    };
+    $('#saveNote').onclick = function () {
+      var body = $('#nb').value.trim();
+      if (!body && !photoBlob && !voiceBlob) return ($('#e').innerHTML = '<div class="err">اكتب ملاحظة أو صوّر أو سجّل صوت</div>');
+      var b = $('#saveNote'); b.disabled = true; b.textContent = 'جاري الحفظ…';
+      var payload = { item_id: item.id, author_id: profile.id, body: body || null, round_id: roundId || null };
+      Promise.all([
+        photoBlob ? uploadMedia(photoBlob, 'item-photos', 'jpg') : Promise.resolve(null),
+        voiceBlob ? uploadMedia(voiceBlob, 'note-audio', 'webm') : Promise.resolve(null)
+      ]).then(function (r) {
+        if (r[0]) payload.photo_paths = [r[0]];
+        if (r[1]) { payload.voice_path = r[1]; payload.voice_seconds = voiceSec; }
+        return api('/rest/v1/notes', { method: 'POST', body: payload, headers: { Prefer: 'return=minimal' } });
+      }).then(function () {
+        closeSheet(); toast('تم حفظ الملاحظة');
+        if (onSaved) onSaved();
+      }).catch(function (e) {
+        $('#e').innerHTML = '<div class="err">' + esc(e.message) + '</div>';
+        b.disabled = false; b.textContent = 'حفظ الملاحظة';
+      });
+    };
+  });
+}
+
+/* ---------- نموذج المرور ---------- */
+var roundState = { sector: '', branch: '', building: '', items: [], marks: {}, notes: {} };
+
+function renderRound() {
+  loading();
+  loadRefs().then(function () {
+    roundState.items = []; roundState.marks = {}; roundState.notes = {};
+    drawRound();
+  }).catch(function (e) { fail(e, renderRound); });
+}
+
+function drawRound() {
+  var r = refs;
+  var branchOpts = r.branches.filter(function (b) { return !roundState.sector || b.sector_id === roundState.sector; });
+  var bldOpts = r.buildings.filter(function (b) { return !roundState.branch || b.branch_id === roundState.branch; });
+  screen(function () {
+    var rows = roundState.items.map(function (it) {
+      var m = roundState.marks[it.id] || {};
+      var hasNote = !!roundState.notes[it.id];
+      return '<div class="tree-node"><div style="flex:1"><div class="nm">' + esc(it.type_name) + ' ' + esc(it.code) + '</div>' +
+        '<div class="sub">' + esc(it.location_detail) + ' · ' + stateChip(it.inspection_state) + '</div>' +
+        '<button class="linkbtn" data-note="' + it.id + '">' + (hasNote ? '✓ ملاحظة محفوظة' : '+ ملاحظة/صورة/صوت') + '</button></div>' +
+        '<div style="text-align:left"><label class="small"><input type="checkbox" data-check="' + it.id + '"' + (m.checked ? ' checked' : '') + '> اتعمل</label>' +
+        '<select data-res="' + it.id + '" class="small" style="margin-top:4px">' +
+        '<option value="">النتيجة</option><option value="ok"' + (m.result === 'ok' ? ' selected' : '') + '>سليم</option>' +
+        '<option value="maintenance"' + (m.result === 'maintenance' ? ' selected' : '') + '>يحتاج صيانة</option>' +
+        '<option value="out_of_service"' + (m.result === 'out_of_service' ? ' selected' : '') + '>خارج الخدمة</option></select></div></div>';
+    }).join('');
+    return '<div class="card"><h2>نموذج مرور</h2>' +
+      '<div class="field"><label>القطاع</label><select id="rSec"><option value="">— اختار —</option>' + r.sectors.map(function (s) { return '<option value="' + s.id + '"' + (roundState.sector === s.id ? ' selected' : '') + '>' + esc(s.name) + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label>الفرع</label><select id="rBr"><option value="">— اختار —</option>' + branchOpts.map(function (b) { return '<option value="' + b.id + '"' + (roundState.branch === b.id ? ' selected' : '') + '>' + esc(b.name) + ' — ' + esc(b.city) + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label>المبنى / المقر</label><select id="rBd"><option value="">— اختار —</option>' + bldOpts.map(function (b) { return '<option value="' + b.id + '"' + (roundState.building === b.id ? ' selected' : '') + '>' + esc(b.name) + '</option>'; }).join('') + '</select></div>' +
+      '</div>' +
+      (roundState.building ? ('<div class="card"><h2>عناصر المبنى (' + roundState.items.length + ')</h2>' + (rows || '<div class="empty">مفيش عناصر في المبنى ده</div>') + '</div>' +
+        '<div class="card"><div class="field"><label>ملاحظة عامة على المرور</label><textarea id="rGen"></textarea></div>' +
+        '<button class="btn" id="saveRound">حفظ المرور</button></div>') : '');
+  }, 'نموذج مرور', true, function () {
+    $('#rSec').onchange = function () { roundState.sector = this.value; roundState.branch = ''; roundState.building = ''; roundState.items = []; drawRound(); };
+    $('#rBr').onchange = function () { roundState.branch = this.value; roundState.building = ''; roundState.items = []; drawRound(); };
+    $('#rBd').onchange = function () {
+      roundState.building = this.value;
+      if (!roundState.building) { roundState.items = []; return drawRound(); }
+      loading();
+      api('/rest/v1/v_items?select=*&building_id=eq.' + roundState.building + '&active=eq.true&order=code.asc').then(function (list) {
+        roundState.items = list || [];
+        drawRound();
+      }).catch(function (e) { toast(e.message); });
+    };
+    $$('[data-check]').forEach(function (c) {
+      c.onchange = function () {
+        var id = c.getAttribute('data-check');
+        roundState.marks[id] = roundState.marks[id] || {};
+        roundState.marks[id].checked = c.checked;
+        if (c.checked) {
+          var s = document.querySelector('[data-res="' + id + '"]');
+          if (s && !s.value) { s.value = 'ok'; roundState.marks[id].result = 'ok'; }
+        }
+      };
+    });
+    $$('[data-res]').forEach(function (s) {
+      s.onchange = function () {
+        var id = s.getAttribute('data-res');
+        roundState.marks[id] = roundState.marks[id] || {};
+        roundState.marks[id].result = s.value;
+      };
+    });
+    $$('[data-note]').forEach(function (b) {
+      b.onclick = function () {
+        var id = b.getAttribute('data-note');
+        var it = roundState.items.filter(function (x) { return x.id === id; })[0];
+        noteSheet(it, null, function () { roundState.notes[id] = true; drawRound(); });
+      };
+    });
+    if ($('#saveRound')) $('#saveRound').onclick = saveRound;
+  });
+}
+
+function saveRound() {
+  var checked = Object.keys(roundState.marks).filter(function (k) { return roundState.marks[k].checked; });
+  if (!checked.length && !Object.keys(roundState.notes).length) return toast('علّم عنصر واحد على الأقل');
+  var btn = $('#saveRound'); btn.disabled = true; btn.textContent = 'جاري الحفظ…';
+  var gen = $('#rGen') ? $('#rGen').value.trim() : '';
+  api('/rest/v1/rounds?select=id', { method: 'POST', headers: { Prefer: 'return=representation' }, body: { building_id: roundState.building, user_id: profile.id, general_note: gen || null, status: 'submitted' } })
+    .then(function (rows) {
+      var roundId = rows[0].id;
+      var rowsToAdd = checked.map(function (id) {
+        return { round_id: roundId, item_id: id, checked: true, result: roundState.marks[id].result || 'ok' };
+      });
+      if (!rowsToAdd.length) return roundId;
+      return api('/rest/v1/round_items', { method: 'POST', headers: { Prefer: 'return=minimal' }, body: rowsToAdd }).then(function () { return roundId; });
+    })
+    .then(function () {
+      toast('تم حفظ المرور وتسجيل الفحوصات');
+      go('#/');
+    })
+    .catch(function (e) {
+      toast(e.message);
+      btn.disabled = false; btn.textContent = 'حفظ المرور';
+    });
+}
+
+/* ---------- اعتماد الملاحظات ---------- */
+function renderNotes() {
+  loading();
+  api('/rest/v1/notes?select=*,item:items(code,type_code,location_detail,building:buildings(name,branch:branches(name))),author:profiles!notes_author_id_fkey(full_name)&order=created_at.desc&limit=40')
+    .then(function (list) { drawNotes(list || []); })
+    .catch(function (e) { fail(e, renderNotes); });
+}
+
+function drawNotes(list) {
+  screen(function () {
+    var rows = list.map(function (n) {
+      var it = n.item || {};
+      var bld = it.building || {};
+      var br = bld.branch || {};
+      return '<div class="card"><div class="row between"><div><div class="nm" style="font-weight:700">' + esc(it.code || '') + ' — ' + esc(bld.name || '') + '</div>' +
+        '<div class="small muted">' + esc(br.name || '') + ' · ' + fmtDate(n.created_at) + ' · ' + esc((n.author && n.author.full_name) || '') + '</div></div>' +
+        '<span class="chip ' + (n.status === 'approved' ? 'ok' : 'due') + '">' + (n.status === 'approved' ? 'معتمدة' : 'مفتوحة') + '</span></div>' +
+        (n.body ? '<div class="small" style="margin-top:8px">' + esc(n.body) + '</div>' : '') +
+        '<div class="row small muted" style="gap:10px;margin-top:6px">' +
+        (n.voice_path ? '<span>🎙️ تسجيل صوتي</span>' : '') + (n.photo_paths && n.photo_paths.length ? '<span>📷 صورة</span>' : '') + '</div>' +
+        (n.status !== 'approved' ? '<button class="btn sm soft" data-ok="' + n.id + '" style="margin-top:10px">اعتماد الملاحظة</button>' : '') + '</div>';
+    }).join('');
+    return rows || '<div class="empty">مفيش ملاحظات</div>';
+  }, 'الملاحظات', true, function () {
+    $$('[data-ok]').forEach(function (b) {
+      b.onclick = function () {
+        b.disabled = true; b.textContent = 'جاري الاعتماد…';
+        api('/rest/v1/notes?id=eq.' + b.getAttribute('data-ok'), {
+          method: 'PATCH', headers: { Prefer: 'return=minimal' },
+          body: { status: 'approved', approved_by: profile.id, approved_at: new Date().toISOString() }
+        }).then(function () { toast('تم الاعتماد'); renderNotes(); })
+          .catch(function (e) { toast(e.message); b.disabled = false; b.textContent = 'اعتماد الملاحظة'; });
+      };
+    });
+  });
+}
+
+/* ---------- الإشعارات ---------- */
+function renderNotifications() {
+  loading();
+  api('/rest/v1/notifications?select=*&user_id=eq.' + profile.id + '&order=created_at.desc&limit=50')
+    .then(function (list) {
+      var arr = list || [];
+      screen(function () {
+        var rows = arr.map(function (n) {
+          return '<div class="tree-node"><div><div class="nm">' + esc(n.title) + '</div>' +
+            '<div class="sub">' + esc(n.body || '') + ' · ' + fmtDate(n.created_at) + '</div></div>' +
+            (n.read_at ? '' : '<span class="tag">جديد</span>') + '</div>';
+        }).join('');
+        return '<div class="card">' + (rows || '<div class="empty">مفيش إشعارات</div>') + '</div>' +
+          (arr.length ? '<button class="btn ghost" id="markAll">علّم الكل مقروء</button>' : '');
+      }, 'الإشعارات', true, function () {
+        if ($('#markAll')) $('#markAll').onclick = function () {
+          api('/rest/v1/notifications?user_id=eq.' + profile.id + '&read_at=is.null', {
+            method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: { read_at: new Date().toISOString() }
+          }).then(function () { toast('تم'); renderNotifications(); }).catch(function (e) { toast(e.message); });
+        };
+      });
+    }).catch(function (e) { fail(e, renderNotifications); });
+}
+
 /* ---------- القائمة ---------- */
 function openMenu() {
   openSheet('<h2>' + esc((profile && profile.full_name) || 'حسابي') + '</h2>' +
     '<div class="small muted" style="margin-bottom:10px">رقم العامل: ' + esc(profile ? profile.employee_no : '') + '</div>' +
+    '<button class="btn soft" id="mRound">نموذج مرور</button>' +
+    '<button class="btn soft" id="mNotes">الملاحظات</button>' +
+    '<button class="btn soft" id="mNotif">الإشعارات</button>' +
     '<button class="btn soft" id="mMe">حسابي</button>' +
     (profile && profile.role === 'admin' ? '<button class="btn soft" id="mAdmin">الإدارة</button>' : '') +
     '<button class="btn danger" id="mOut">تسجيل خروج</button>', function () {
+    $('#mRound').onclick = function () { closeSheet(); go('#/round'); };
+    $('#mNotes').onclick = function () { closeSheet(); go('#/notes'); };
+    $('#mNotif').onclick = function () { closeSheet(); go('#/notifications'); };
     $('#mMe').onclick = function () { closeSheet(); go('#/me'); };
     if ($('#mAdmin')) $('#mAdmin').onclick = function () { closeSheet(); go('#/admin'); };
     $('#mOut').onclick = function () { closeSheet(); logout(); };
@@ -945,6 +1194,9 @@ function render() {
   if (/^#\/item\/[^/]+\/edit$/.test(h)) return renderItemForm(h.split('/')[2]);
   if (/^#\/item\/[^/]+$/.test(h)) return renderItem(h.split('/')[2]);
   if (h === '#/items') return renderItems();
+  if (h === '#/round') return renderRound();
+  if (h === '#/notes') return renderNotes();
+  if (h === '#/notifications') return renderNotifications();
   if (h === '#/structure') return renderStructure();
   if (h === '#/admin') return renderAdmin();
   if (h === '#/me') return renderMe();
